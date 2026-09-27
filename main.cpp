@@ -222,7 +222,119 @@ CmapEncodingRecord readCmapFormat4(std::ifstream& file, const TableRecord& cmap 
   throw std::runtime_error("no cmap format 4 subtable found");
 }
 
-// parse format 4 subtable
+struct format4 {
+  uint16_t format = 4;
+  uint16_t length = 0;
+  uint16_t language = 0;
+  uint16_t segCountX2 = 0;
+  uint16_t searchRange = 0;
+  uint16_t entrySelector = 0;
+  uint16_t rangeShift = 0;
+  std::vector<uint16_t> endCode;
+  uint16_t reservedPad = 0;
+  std::vector<uint16_t> startCode;
+  std::vector<int16_t> idDelta;
+  std::vector<uint16_t> idRangeOffset;
+  std::vector<uint16_t> glyphIdArray;
+};
+
+format4 readCmapFormat4(std::ifstream& file, const TableRecord& cmap, const CmapEncodingRecord& record) {
+  require(record.offset <= cmap.length, "cmap format 4 offset is out of bounds");
+  seekTo(file, cmap.offset + record.offset);
+
+  format4 subtable;
+  subtable.format = readU16BE(file);
+  require(subtable.format == 4, "cmap subtable is not format 4");
+
+  subtable.length = readU16BE(file);
+  subtable.language = readU16BE(file);
+  subtable.segCountX2 = readU16BE(file);
+  subtable.searchRange = readU16BE(file);
+  subtable.entrySelector = readU16BE(file);
+  subtable.rangeShift = readU16BE(file);
+
+  require(subtable.segCountX2 != 0 && subtable.segCountX2 % 2 == 0,
+          "invalid cmap format 4 segment count");
+
+  const uint32_t segmentCount = subtable.segCountX2 / 2;
+  const uint32_t minimumLength = 16 + 8 * segmentCount;
+  require(subtable.length >= minimumLength,
+          "cmap format 4 subtable is too short");
+  require(subtable.length <= cmap.length - record.offset,
+          "cmap format 4 subtable exceeds cmap bounds");
+  require((subtable.length - minimumLength) % 2 == 0,
+          "invalid cmap format 4 glyph array length");
+
+  subtable.endCode.reserve(segmentCount);
+  subtable.startCode.reserve(segmentCount);
+  subtable.idDelta.reserve(segmentCount);
+  subtable.idRangeOffset.reserve(segmentCount);
+
+  for (uint32_t i = 0; i < segmentCount; ++i) {
+    subtable.endCode.push_back(readU16BE(file));
+  }
+
+  subtable.reservedPad = readU16BE(file);
+  require(subtable.reservedPad == 0,
+          "invalid cmap format 4 reserved padding");
+
+  for (uint32_t i = 0; i < segmentCount; ++i) {
+    subtable.startCode.push_back(readU16BE(file));
+  }
+  for (uint32_t i = 0; i < segmentCount; ++i) {
+    subtable.idDelta.push_back(readI16BE(file));
+  }
+  for (uint32_t i = 0; i < segmentCount; ++i) {
+    subtable.idRangeOffset.push_back(readU16BE(file));
+  }
+
+  const uint32_t glyphCount = (subtable.length - minimumLength) / 2;
+  subtable.glyphIdArray.reserve(glyphCount);
+  for (uint32_t i = 0; i < glyphCount; ++i) {
+    subtable.glyphIdArray.push_back(readU16BE(file));
+  }
+
+  return subtable;
+}
+
+uint16_t getGlyphId(std::ifstream&, const format4& table, uint16_t codepoint) {
+  const uint16_t segCount = table.segCountX2 / 2;
+  require(table.startCode.size() >= segCount &&
+              table.endCode.size() >= segCount &&
+              table.idDelta.size() >= segCount &&
+              table.idRangeOffset.size() >= segCount,
+          "incomplete cmap format 4 segment arrays");
+
+  for (uint16_t i = 0; i < segCount; i++) {
+    if (codepoint < table.startCode[i]) continue;
+    if (codepoint > table.endCode[i]) continue;
+
+    // For contiguous range of characters
+    if (table.idRangeOffset[i] == 0) {
+      return static_cast<uint16_t>(codepoint + table.idDelta[i]);
+    }
+
+    require(table.idRangeOffset[i] % 2 == 0,
+            "invalid cmap format 4 range offset");
+
+    // idRangeOffset is measured in bytes from its own array element. Convert
+    // that address to an index relative to the start of glyphIdArray.
+    const int32_t glyphIndex = static_cast<int32_t>(i) - segCount +
+        table.idRangeOffset[i] / 2 +
+        (codepoint - table.startCode[i]);
+    require(glyphIndex >= 0 &&
+                static_cast<size_t>(glyphIndex) < table.glyphIdArray.size(),
+            "cmap format 4 glyph index is out of bounds");
+
+    const uint16_t glyphId = table.glyphIdArray[glyphIndex];
+    if (glyphId == 0) {
+      return 0;
+    }
+    return static_cast<uint16_t>(glyphId + table.idDelta[i]);
+  }
+
+  return 0;
+}
 
 int main() {
   try {
@@ -234,6 +346,7 @@ int main() {
     std::cout << "sfnt version: 0x" << std::hex << std::setw(8)
               << std::setfill('0') << offset.sfntVersion << std::dec << "\n";
     std::cout << "num tables: " << offset.numTables << "\n";
+
     auto tables = readTableDirectory(file, offset.numTables);
 
     for (const auto& [tag, record] : tables) {
@@ -258,7 +371,14 @@ int main() {
 
   CmapEncodingRecord cmapFormat4 = readCmapFormat4(file, requiredTable(tables, "cmap"), cmapEncodingRecords);
 
-  std::cout << "offset :" << cmapFormat4.offset << std::endl << "encodingID :" << cmapFormat4.encodingID << std::endl << "platformID :" << cmapFormat4.platformID << std::endl;
+  std::cout << "offset :" << cmapFormat4.offset << std::endl << "encodingID :" << cmapFormat4.encodingID << std::endl << "platformID:" << cmapFormat4.platformID << std::endl;
+
+  format4 format4Table = readCmapFormat4(
+      file, requiredTable(tables, "cmap"), cmapFormat4);
+  const uint16_t sampleCodepoint = static_cast<uint16_t>('A');
+  const uint16_t sampleGlyphId =
+      getGlyphId(file, format4Table, sampleCodepoint);
+  std::cout << "glyph ID for 'A': " << sampleGlyphId << "\n";
 
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << "\n";
