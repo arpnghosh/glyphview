@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -5,6 +6,7 @@
 #include <iostream>
 #include <ostream>
 #include <stdexcept>
+#include <sys/types.h>
 #include <unordered_map>
 #include <vector>
 
@@ -110,12 +112,12 @@ requiredTable(const std::unordered_map<std::string, TableRecord> &tables,
   return it->second;
 }
 
-FontMetrics readMetrics(
-    std::ifstream& file,
-    const std::unordered_map<std::string, TableRecord>& tables) {
+FontMetrics
+readMetrics(std::ifstream &file,
+            const std::unordered_map<std::string, TableRecord> &tables) {
   FontMetrics metrics;
 
-  const TableRecord& head = requiredTable(tables, "head");
+  const TableRecord &head = requiredTable(tables, "head");
   seekTo(file, head.offset + 18);
   metrics.unitsPerEm = readU16BE(file);
   seekTo(file, head.offset + 50);
@@ -123,11 +125,11 @@ FontMetrics readMetrics(
   require(metrics.indexToLocFormat == 0 || metrics.indexToLocFormat == 1,
           "unsupported indexToLocFormat");
 
-  const TableRecord& maxp = requiredTable(tables, "maxp");
+  const TableRecord &maxp = requiredTable(tables, "maxp");
   seekTo(file, maxp.offset + 4);
   metrics.numGlyphs = readU16BE(file);
 
-  const TableRecord& hhea = requiredTable(tables, "hhea");
+  const TableRecord &hhea = requiredTable(tables, "hhea");
   seekTo(file, hhea.offset + 4);
   metrics.ascender = readI16BE(file);
   metrics.descender = readI16BE(file);
@@ -139,10 +141,8 @@ FontMetrics readMetrics(
   return metrics;
 }
 
-std::vector<uint32_t> readLoca(
-    std::ifstream& file,
-    const TableRecord& loca,
-    const FontMetrics& metrics) {
+std::vector<uint32_t> readLoca(std::ifstream &file, const TableRecord &loca,
+                               const FontMetrics &metrics) {
   std::vector<uint32_t> offsets;
   offsets.reserve(uint32_t(metrics.numGlyphs) + 1);
 
@@ -174,43 +174,45 @@ struct CmapEncodingRecord {
 //   std::vector<CmapEncodingRecord> CmapEncodingRecords;
 // };
 
-std::vector<CmapEncodingRecord> readCmap(std::ifstream& file, const TableRecord& cmap) {
-  
+std::vector<CmapEncodingRecord> readCmap(std::ifstream &file,
+                                         const TableRecord &cmap) {
+
   std::vector<CmapEncodingRecord> CmapEncodingRecords;
-  
+
   file.seekg(cmap.offset);
-  
+
   uint16_t version = readU16BE(file);
   uint16_t numTables = readU16BE(file);
 
-  for (uint16_t i = 0; i < numTables ; i++) {
-      uint16_t platformID = readU16BE(file); 
-      uint16_t encodingID = readU16BE(file); 
-      uint32_t offset = readU32BE(file); 
+  for (uint16_t i = 0; i < numTables; i++) {
+    uint16_t platformID = readU16BE(file);
+    uint16_t encodingID = readU16BE(file);
+    uint32_t offset = readU32BE(file);
 
-      // auto returnPos = file.tellg();
-     
-      CmapEncodingRecords.push_back({platformID, encodingID, offset});
-      
-      // seekTo(file, cmap.offset + offset);
-      // 
-      // uint16_t format = readU16BE(file);
-      //
-      // if (format == 4) {
-      //   std::cout << format << std::endl;
-      //   file.seekg(returnPos);
-      //   return {platformID, encodingID, offset};
-      // }
-      //
-      // std::cout << format << std::endl;
+    // auto returnPos = file.tellg();
 
-      // file.seekg(returnPos);
+    CmapEncodingRecords.push_back({platformID, encodingID, offset});
+
+    // seekTo(file, cmap.offset + offset);
+    //
+    // uint16_t format = readU16BE(file);
+    //
+    // if (format == 4) {
+    //   std::cout << format << std::endl;
+    //   file.seekg(returnPos);
+    //   return {platformID, encodingID, offset};
+    // }
+    //
+    // std::cout << format << std::endl;
+
+    // file.seekg(returnPos);
   }
   return CmapEncodingRecords;
 }
 
-CmapEncodingRecord readCmapFormat4(std::ifstream& file, const TableRecord& cmap ,std::vector<CmapEncodingRecord> &records) {
-  for (const auto& record : records) {
+CmapEncodingRecord readCmapFormat4(std::ifstream &file, const TableRecord &cmap,
+                                   std::vector<CmapEncodingRecord> &records) {
+  for (const auto &record : records) {
     seekTo(file, cmap.offset + record.offset);
 
     uint16_t format = readU16BE(file);
@@ -238,8 +240,10 @@ struct format4 {
   std::vector<uint16_t> glyphIdArray;
 };
 
-format4 readCmapFormat4(std::ifstream& file, const TableRecord& cmap, const CmapEncodingRecord& record) {
-  require(record.offset <= cmap.length, "cmap format 4 offset is out of bounds");
+format4 readCmapFormat4(std::ifstream &file, const TableRecord &cmap,
+                        const CmapEncodingRecord &record) {
+  require(record.offset <= cmap.length,
+          "cmap format 4 offset is out of bounds");
   seekTo(file, cmap.offset + record.offset);
 
   format4 subtable;
@@ -275,8 +279,7 @@ format4 readCmapFormat4(std::ifstream& file, const TableRecord& cmap, const Cmap
   }
 
   subtable.reservedPad = readU16BE(file);
-  require(subtable.reservedPad == 0,
-          "invalid cmap format 4 reserved padding");
+  require(subtable.reservedPad == 0, "invalid cmap format 4 reserved padding");
 
   for (uint32_t i = 0; i < segmentCount; ++i) {
     subtable.startCode.push_back(readU16BE(file));
@@ -297,7 +300,7 @@ format4 readCmapFormat4(std::ifstream& file, const TableRecord& cmap, const Cmap
   return subtable;
 }
 
-uint16_t getGlyphId(std::ifstream&, const format4& table, uint16_t codepoint) {
+uint16_t getGlyphId(std::ifstream &, const format4 &table, uint16_t codepoint) {
   const uint16_t segCount = table.segCountX2 / 2;
   require(table.startCode.size() >= segCount &&
               table.endCode.size() >= segCount &&
@@ -306,8 +309,10 @@ uint16_t getGlyphId(std::ifstream&, const format4& table, uint16_t codepoint) {
           "incomplete cmap format 4 segment arrays");
 
   for (uint16_t i = 0; i < segCount; i++) {
-    if (codepoint < table.startCode[i]) continue;
-    if (codepoint > table.endCode[i]) continue;
+    if (codepoint < table.startCode[i])
+      continue;
+    if (codepoint > table.endCode[i])
+      continue;
 
     // For contiguous range of characters
     if (table.idRangeOffset[i] == 0) {
@@ -320,8 +325,8 @@ uint16_t getGlyphId(std::ifstream&, const format4& table, uint16_t codepoint) {
     // idRangeOffset is measured in bytes from its own array element. Convert
     // that address to an index relative to the start of glyphIdArray.
     const int32_t glyphIndex = static_cast<int32_t>(i) - segCount +
-        table.idRangeOffset[i] / 2 +
-        (codepoint - table.startCode[i]);
+                               table.idRangeOffset[i] / 2 +
+                               (codepoint - table.startCode[i]);
     require(glyphIndex >= 0 &&
                 static_cast<size_t>(glyphIndex) < table.glyphIdArray.size(),
             "cmap format 4 glyph index is out of bounds");
@@ -334,6 +339,121 @@ uint16_t getGlyphId(std::ifstream&, const format4& table, uint16_t codepoint) {
   }
 
   return 0;
+}
+
+struct glyphRange {
+  int32_t offset;
+  int32_t length;
+};
+
+glyphRange
+glyphRangeForId(std::ifstream &file,
+                const std::unordered_map<std::string, TableRecord> &tables,
+                const FontMetrics &metrics, const int16_t glyphId) {
+  const TableRecord &loca = requiredTable(tables, "loca");
+  std::vector<uint32_t> offsets = readLoca(file, loca, metrics);
+
+  glyphRange data;
+
+  data.offset = offsets[glyphId];
+  data.length = offsets[glyphId + 1] - offsets[glyphId];
+
+  return data;
+}
+
+// parsing the glyph table
+struct glyphHeaderData {
+  int16_t numOfContours;
+  int16_t xMin;
+  int16_t yMin;
+  int16_t xMax;
+  int16_t yMax;
+};
+
+struct simpleGlyph {
+  glyphHeaderData header;
+  std::vector<int16_t> endPtsOfContours;
+  int16_t instructionLength;
+  std::vector<int8_t> instructions;
+  std::vector<int8_t> flags;
+  std::vector<int> xCoordinates;
+  std::vector<int> yCoordinates;
+};
+
+bool isFlagIndexSet(uint8_t flag, uint8_t index) { return (flag >> index) & 1; }
+
+std::vector<int> readCoordinates(std::ifstream &file,
+                                 const std::vector<int8_t> &flags,
+                                 bool isXcoord) {
+  uint8_t shortVectorBit = isXcoord ? 1 : 2;
+  uint8_t signSkipVectorBit = isXcoord ? 4 : 5;
+
+  std::vector<int> coordinates;
+  coordinates.reserve(flags.size());
+
+  for (size_t i = 0; i < flags.size(); i++) {
+    uint8_t flag = static_cast<uint8_t>(flags[i]);
+    bool isShort = isFlagIndexSet(flag, shortVectorBit);
+
+    int prevCoord = coordinates.empty() ? 0 : coordinates.back();
+    int offset = 0;
+
+    if (isShort) {
+      int8_t byteOffset = readU8(file);
+      int sign = isFlagIndexSet(flag, signSkipVectorBit) ? 1 : -1;
+      offset = sign * byteOffset;
+    } else if (!isFlagIndexSet(flag, signSkipVectorBit)) {
+      int16_t wordOffset = static_cast<int16_t>(readU16BE(file));
+      offset = wordOffset;
+    }
+
+    coordinates.push_back(prevCoord + offset);
+  }
+  return coordinates;
+}
+
+// struct compoundGlyph {};
+
+simpleGlyph parseGlyphData(std::ifstream &file, const glyphRange &range,
+                           const TableRecord &glyph) {
+  glyphHeaderData d;
+  seekTo(file, glyph.offset + range.offset);
+  d.numOfContours = readU16BE(file);
+  d.xMin = readU16BE(file);
+  d.yMin = readU16BE(file);
+  d.xMax = readU16BE(file);
+  d.yMax = readU16BE(file);
+
+  simpleGlyph g;
+  uint16_t numPoints = 0;
+
+  for (uint16_t i = 0; i < d.numOfContours; i++) {
+    uint16_t contourEndIndex = readU16BE(file);
+    uint16_t numPoints =
+        std::max(numPoints, static_cast<uint16_t>(contourEndIndex + 1));
+    g.endPtsOfContours[i] = contourEndIndex;
+  }
+
+  g.instructionLength = readU16BE(file);
+  seekTo(file, g.instructionLength); // skip the instructionLength
+
+  g.flags.reserve(numPoints);
+
+  // Flag expansion algorithm
+  while (g.flags.size() < numPoints) {
+    uint8_t flag = readU8(file);
+    g.flags.push_back(flag);
+
+    if (isFlagIndexSet(flag, 3)) {        // REPEAT_FLAG
+      uint8_t repeatCount = readU8(file); // number of *additional* copies
+      for (uint8_t i = 0; i < repeatCount; ++i)
+        g.flags.push_back(flag);
+    }
+  }
+  g.xCoordinates = readCoordinates(file, g.flags, true);
+  g.yCoordinates = readCoordinates(file, g.flags, false);
+
+  return g;
 }
 
 int main() {
@@ -349,41 +469,51 @@ int main() {
 
     auto tables = readTableDirectory(file, offset.numTables);
 
-    for (const auto& [tag, record] : tables) {
-      std::cout << "tag=" << tag
-                << " offset=" << record.offset
+    for (const auto &[tag, record] : tables) {
+      std::cout << "tag=" << tag << " offset=" << record.offset
                 << " length=" << record.length
-                << " checksum=" << record.checksum
-                << "\n";
+                << " checksum=" << record.checksum << "\n";
     }
-    
-  FontMetrics metrics = readMetrics(file, tables);
-  std::cout << "unitsPerEm: " << metrics.unitsPerEm << "\n";
-  std::cout << "indexToLocFormat: " << metrics.indexToLocFormat << "\n";
-  std::cout << "numGlyphs: " << metrics.numGlyphs << "\n";
 
-  // std::vector<uint32_t> loca = readLoca(file, requiredTable(tables, "loca"), metrics);
-  // for (size_t i = 0; i < std::min<size_t>(10, loca.size()); i++) {
-    // std::cout << "  " << i << ": " << loca[i] << "\n";
-  // }
+    FontMetrics metrics = readMetrics(file, tables);
+    std::cout << "unitsPerEm: " << metrics.unitsPerEm << "\n";
+    std::cout << "indexToLocFormat: " << metrics.indexToLocFormat << "\n";
+    std::cout << "numGlyphs: " << metrics.numGlyphs << "\n";
 
-  std::vector<CmapEncodingRecord> cmapEncodingRecords = readCmap(file, requiredTable(tables, "cmap")); 
+    // std::vector<uint32_t> loca = readLoca(file, requiredTable(tables,
+    // "loca"), metrics); for (size_t i = 0; i < std::min<size_t>(10,
+    // loca.size()); i++) { std::cout << "  " << i << ": " << loca[i] << "\n";
+    // }
 
-  CmapEncodingRecord cmapFormat4 = readCmapFormat4(file, requiredTable(tables, "cmap"), cmapEncodingRecords);
+    std::vector<CmapEncodingRecord> cmapEncodingRecords =
+        readCmap(file, requiredTable(tables, "cmap"));
 
-  std::cout << "offset :" << cmapFormat4.offset << std::endl << "encodingID :" << cmapFormat4.encodingID << std::endl << "platformID:" << cmapFormat4.platformID << std::endl;
+    CmapEncodingRecord cmapFormat4 = readCmapFormat4(
+        file, requiredTable(tables, "cmap"), cmapEncodingRecords);
 
-  format4 format4Table = readCmapFormat4(
-      file, requiredTable(tables, "cmap"), cmapFormat4);
-  const uint16_t sampleCodepoint = static_cast<uint16_t>('A');
-  const uint16_t sampleGlyphId =
-      getGlyphId(file, format4Table, sampleCodepoint);
-  std::cout << "glyph ID for 'A': " << sampleGlyphId << "\n";
+    std::cout << "offset :" << cmapFormat4.offset << std::endl
+              << "encodingID :" << cmapFormat4.encodingID << std::endl
+              << "platformID:" << cmapFormat4.platformID << std::endl;
 
+    format4 format4Table =
+        readCmapFormat4(file, requiredTable(tables, "cmap"), cmapFormat4);
+    const uint16_t sampleCodepoint = static_cast<uint16_t>('A');
+    const uint16_t sampleGlyphId =
+        getGlyphId(file, format4Table, sampleCodepoint);
+    std::cout << "glyph ID for 'A': " << sampleGlyphId << "\n";
+
+    glyphRange glyphRangeData =
+        glyphRangeForId(file, tables, metrics, sampleGlyphId);
+    std::cout << "glyph offset: " << glyphRangeData.offset << "\n";
+    std::cout << "glyph length: " << glyphRangeData.length << "\n";
+
+    simpleGlyph gd =
+        parseGlyphData(file, glyphRangeData, requiredTable(tables, "glyf"));
+
+    // std::cout << gd.numOfContours;
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;
   }
-
   return 0;
 }
