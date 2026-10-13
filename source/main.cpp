@@ -1,4 +1,6 @@
+#include <SDL2/SDL.h>
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <exception>
 #include <fstream>
@@ -57,6 +59,11 @@ std::string readTag(std::ifstream &file) {
   file.read(tag, 4);
   require(bool(file), "failed to read table tag");
   return std::string(tag, 4);
+}
+
+void skipTo(std::ifstream &file, uint32_t offset) {
+  file.seekg(offset, std::ios::cur);
+  require(bool(file), "failed to skip");
 }
 
 void seekTo(std::ifstream &file, uint32_t offset) {
@@ -399,7 +406,7 @@ std::vector<int> readCoordinates(std::ifstream &file,
     int offset = 0;
 
     if (isShort) {
-      int8_t byteOffset = readU8(file);
+      int byteOffset = readU8(file);
       int sign = isFlagIndexSet(flag, signSkipVectorBit) ? 1 : -1;
       offset = sign * byteOffset;
     } else if (!isFlagIndexSet(flag, signSkipVectorBit)) {
@@ -419,23 +426,25 @@ simpleGlyph parseGlyphData(std::ifstream &file, const glyphRange &range,
   glyphHeaderData d;
   seekTo(file, glyph.offset + range.offset);
   d.numOfContours = readU16BE(file);
-  d.xMin = readU16BE(file);
-  d.yMin = readU16BE(file);
-  d.xMax = readU16BE(file);
-  d.yMax = readU16BE(file);
+  d.xMin = readI16BE(file);
+  d.yMin = readI16BE(file);
+  d.xMax = readI16BE(file);
+  d.yMax = readI16BE(file);
 
   simpleGlyph g;
   uint16_t numPoints = 0;
 
+  g.header = d;
+  g.endPtsOfContours.resize(d.numOfContours);
+
   for (uint16_t i = 0; i < d.numOfContours; i++) {
     uint16_t contourEndIndex = readU16BE(file);
-    uint16_t numPoints =
-        std::max(numPoints, static_cast<uint16_t>(contourEndIndex + 1));
+    numPoints = std::max(numPoints, static_cast<uint16_t>(contourEndIndex + 1));
     g.endPtsOfContours[i] = contourEndIndex;
   }
 
   g.instructionLength = readU16BE(file);
-  seekTo(file, g.instructionLength); // skip the instructionLength
+  skipTo(file, g.instructionLength); // skip the instructionLength
 
   g.flags.reserve(numPoints);
 
@@ -456,10 +465,66 @@ simpleGlyph parseGlyphData(std::ifstream &file, const glyphRange &range,
   return g;
 }
 
+struct Pt {
+  float x, y;
+  bool on; // outline passes through the point or not
+};
+
+struct Segment {
+  bool isCurve;
+  Pt p0;
+  Pt c;
+  Pt p1;
+};
+
+using Contour = std::vector<std::vector<Pt>>;
+
+std::vector<std::vector<Pt>> splitContour(const simpleGlyph &g) {
+  std::vector<std::vector<Pt>> out;
+  size_t start = 0;
+  for (int16_t e : g.endPtsOfContours) {
+    size_t end = uint16_t(e);
+    std::vector<Pt> c;
+    for (size_t i = start; i <= end; i++) {
+      c.push_back({float(g.xCoordinates[i]), float(g.yCoordinates[i]),
+                   (g.flags[i] & 0x01) != 0});
+    }
+    out.push_back(c);
+    start = end + 1;
+  }
+  return out;
+}
+
+constexpr int WIDTH = 800;
+constexpr int HEIGHT = 800;
+
+constexpr float SCALE = 0.5f;
+constexpr float OFFSET_X = 100.0f;
+constexpr float BASELINE_Y = 650.0f;
+
+void drawPoints(SDL_Renderer *renderer, const Contour &contours) {
+  for (const auto &contour : contours) {
+    for (const Pt &p : contour) {
+      int x = static_cast<int>(OFFSET_X + p.x * SCALE);
+      int y = static_cast<int>(BASELINE_Y - p.y * SCALE);
+
+      if (p.on) {
+        // On-curve points: blue
+        SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
+      } else {
+        // Off-curve control points: red
+        SDL_SetRenderDrawColor(renderer, 255, 0, 0, 255);
+      }
+
+      SDL_RenderDrawPoint(renderer, x, y);
+    }
+  }
+}
+
 int main() {
   try {
-    std::ifstream file("IoskeleyMono-Regular.ttf", std::ios::binary);
-    require(bool(file), "fai");
+    std::ifstream file("../fonts/IoskeleyMono.ttf", std::ios::binary);
+    require(bool(file), "failed to find the font file");
 
     OffsetTable offset = readOffsetTable(file);
 
@@ -497,7 +562,7 @@ int main() {
 
     format4 format4Table =
         readCmapFormat4(file, requiredTable(tables, "cmap"), cmapFormat4);
-    const uint16_t sampleCodepoint = static_cast<uint16_t>('A');
+    const uint16_t sampleCodepoint = static_cast<uint16_t>('B');
     const uint16_t sampleGlyphId =
         getGlyphId(file, format4Table, sampleCodepoint);
     std::cout << "glyph ID for 'A': " << sampleGlyphId << "\n";
@@ -510,7 +575,114 @@ int main() {
     simpleGlyph gd =
         parseGlyphData(file, glyphRangeData, requiredTable(tables, "glyf"));
 
-    // std::cout << gd.numOfContours;
+    // Output glyph header
+    std::cout << "Glyph header:\n";
+    std::cout << "  numOfContours: " << gd.header.numOfContours << "\n";
+    std::cout << "  xMin: " << gd.header.xMin << "\n";
+    std::cout << "  yMin: " << gd.header.yMin << "\n";
+    std::cout << "  xMax: " << gd.header.xMax << "\n";
+    std::cout << "  yMax: " << gd.header.yMax << "\n";
+
+    // Check header abnormalities
+    if (gd.header.numOfContours == 0) {
+      std::cerr << "Warning: glyph has 0 contours\n";
+    }
+    if (gd.header.xMin >= gd.header.xMax) {
+      std::cerr << "Warning: invalid xMin >= xMax\n";
+    }
+    if (gd.header.yMin >= gd.header.yMax) {
+      std::cerr << "Warning: invalid yMin >= yMax\n";
+    }
+
+    // Output contour end points
+    std::cout << "Contour end points (" << gd.endPtsOfContours.size() << "):\n";
+    for (size_t i = 0; i < gd.endPtsOfContours.size(); i++) {
+      std::cout << "  [" << i << "]: " << gd.endPtsOfContours[i] << "\n";
+    }
+    if (gd.endPtsOfContours.empty()) {
+      std::cerr << "Warning: no contour end points\n";
+    }
+
+    // Output flags
+    std::cout << "Flags (" << gd.flags.size() << "):\n";
+    for (size_t i = 0; i < gd.flags.size(); i++) {
+      std::cout << "  [" << i << "]: 0x" << std::hex << (int)gd.flags[i]
+                << std::dec << "\n";
+    }
+    if (gd.flags.empty()) {
+      std::cerr << "Warning: no flags\n";
+    }
+
+    // Output x coordinates
+    std::cout << "X coordinates (" << gd.xCoordinates.size() << "):";
+    for (size_t i = 0; i < gd.xCoordinates.size(); i++) {
+      std::cout << " " << gd.xCoordinates[i];
+    }
+    std::cout << "\n";
+    if (gd.xCoordinates.empty()) {
+      std::cerr << "Warning: no x coordinates\n";
+    }
+
+    // Output y coordinates
+    std::cout << "Y coordinates (" << gd.yCoordinates.size() << "):";
+    for (size_t i = 0; i < gd.yCoordinates.size(); i++) {
+      std::cout << " " << gd.yCoordinates[i];
+    }
+    std::cout << "\n";
+    if (gd.yCoordinates.empty()) {
+      std::cerr << "Warning: no y coordinates\n";
+    }
+
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+      std::cerr << SDL_GetError() << '\n';
+      return 1;
+    }
+
+    SDL_Window *window = SDL_CreateWindow(
+        "TTF Point Viewer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        WIDTH, HEIGHT, SDL_WINDOW_SHOWN);
+
+    if (!window) {
+      std::cerr << SDL_GetError() << '\n';
+      SDL_Quit();
+      return 1;
+    }
+
+    // Force CPU software rendering.
+    SDL_Renderer *renderer =
+        SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+
+    if (!renderer) {
+      std::cerr << SDL_GetError() << '\n';
+      SDL_DestroyWindow(window);
+      SDL_Quit();
+      return 1;
+    }
+
+    // Replace this example with your parsed TTF contours.
+    std::vector<std::vector<Pt>> contours = splitContour(gd);
+
+    bool running = true;
+    SDL_Event event;
+
+    while (running) {
+      while (SDL_PollEvent(&event)) {
+        if (event.type == SDL_QUIT) {
+          running = false;
+        }
+      }
+      SDL_SetRenderDrawColor(renderer, 17, 17, 27, 255);
+      SDL_RenderClear(renderer);
+
+      drawPoints(renderer, contours);
+
+      SDL_RenderPresent(renderer);
+    }
+
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
+
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << "\n";
     return 1;
