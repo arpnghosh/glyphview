@@ -1,14 +1,9 @@
 #include <SDL2/SDL.h>
 #include <algorithm>
 #include <cstddef>
-#include <cstdint>
-#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <ostream>
-#include <stdexcept>
-#include <sys/types.h>
 #include <unordered_map>
 #include <vector>
 
@@ -477,7 +472,7 @@ struct Segment {
   Pt p1;
 };
 
-using Contour = std::vector<std::vector<Pt>>;
+using Contour = std::vector<Segment>;
 
 std::vector<std::vector<Pt>> splitContour(const simpleGlyph &g) {
   std::vector<std::vector<Pt>> out;
@@ -487,7 +482,7 @@ std::vector<std::vector<Pt>> splitContour(const simpleGlyph &g) {
     std::vector<Pt> c;
     for (size_t i = start; i <= end; i++) {
       c.push_back({float(g.xCoordinates[i]), float(g.yCoordinates[i]),
-                   (g.flags[i] & 0x01) != 0});
+                   isFlagIndexSet(g.flags[i], 0)});
     }
     out.push_back(c);
     start = end + 1;
@@ -495,31 +490,113 @@ std::vector<std::vector<Pt>> splitContour(const simpleGlyph &g) {
   return out;
 }
 
-constexpr int WIDTH = 800;
-constexpr int HEIGHT = 800;
-
-constexpr float SCALE = 0.5f;
-constexpr float OFFSET_X = 100.0f;
-constexpr float BASELINE_Y = 650.0f;
-
-void drawPoints(SDL_Renderer *renderer, const Contour &contours) {
-  for (const auto &contour : contours) {
-    for (const Pt &p : contour) {
-      int x = static_cast<int>(OFFSET_X + p.x * SCALE);
-      int y = static_cast<int>(BASELINE_Y - p.y * SCALE);
-
-      if (p.on) {
-        // On-curve points: blue
-        SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
-      } else {
-        // Off-curve control points: red
-        SDL_SetRenderDrawColor(renderer, 255, 0, 0, 255);
-      }
-
-      SDL_RenderDrawPoint(renderer, x, y);
+std::vector<Pt> rotatePts(std::vector<Pt> in) {
+  if (in.empty()) {
+    return in;
+  }
+  for (size_t i = 0; i < in.size(); i++) {
+    if (in[i].on) {
+      std::rotate(in.begin(), in.begin() + i, in.end());
+      break;
     }
   }
+
+  Pt mp;
+  mp.on = true;
+  mp.x = (in[0].x + in[in.size() - 1].x) / 2.0f;
+  mp.y = (in[0].y + in[in.size() - 1].y) / 2.0f;
+  in.insert(in.begin(), mp);
+
+  return in;
 }
+
+std::vector<Contour> buildContours(std::vector<std::vector<Pt>> Pts) {
+
+  std::vector<Contour> contours;
+
+  for (size_t i = 0; i < Pts.size(); i++) {
+
+    std::vector<Pt> pts = rotatePts(Pts[i]);
+    pts.push_back(pts[0]);
+    std::vector<Segment> seg;
+
+    int j = 1;
+    int n = pts.size();
+    Pt cur = pts[0];
+
+    while (j < n) {
+      if (pts[j].on) {
+        // current --- next : Line Segment
+        Segment s;
+        s.isCurve = false;
+        s.p0 = cur;
+        s.p1 = pts[j];
+        seg.push_back(s);
+        cur = pts[j];
+        j++;
+      } else {
+        // on -- off -- on
+        if (pts[j + 1].on) {
+          Segment s;
+          s.isCurve = true;
+          s.p0 = cur;
+          s.c = pts[j];
+          s.p1 = pts[j + 1];
+          seg.push_back(s);
+
+          cur = pts[j + 1];
+          j += 2;
+        }
+        // on -- off -- off
+        else if (!pts[j + 1].on) {
+          Pt m;
+          m.x = (pts[j].x + pts[j + 1].x) / 2.0f;
+          m.y = (pts[j].y + pts[j + 1].y) / 2.0f;
+          m.on = true;
+
+          Segment s;
+          s.isCurve = true;
+          s.p0 = cur;
+          s.c = pts[j];
+          s.p1 = m;
+          seg.push_back(s);
+
+          cur = m;
+          j++;
+        }
+      }
+    }
+    contours.push_back(seg);
+  }
+  return contours;
+}
+
+// constexpr int WIDTH = 800;
+// constexpr int HEIGHT = 800;
+
+// constexpr float SCALE = 0.5f;
+// constexpr float OFFSET_X = 100.0f;
+// constexpr float BASELINE_Y = 650.0f;
+
+// void drawPoints(SDL_Renderer *renderer,
+//                 const std::vector<std::vector<Pt>> &contours) {
+//   for (const auto &contour : contours) {
+//     for (const Pt &p : contour) {
+//       int x = static_cast<int>(OFFSET_X + p.x * SCALE);
+//       int y = static_cast<int>(BASELINE_Y - p.y * SCALE);
+
+//       if (p.on) {
+//         // On-curve points: blue
+//         SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
+//       } else {
+//         // Off-curve control points: red
+//         SDL_SetRenderDrawColor(renderer, 255, 0, 0, 255);
+//       }
+
+//       SDL_RenderDrawPoint(renderer, x, y);
+//     }
+//   }
+// }
 
 int main() {
   try {
@@ -633,55 +710,77 @@ int main() {
       std::cerr << "Warning: no y coordinates\n";
     }
 
-    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-      std::cerr << SDL_GetError() << '\n';
-      return 1;
-    }
+    // if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+    //   std::cerr << SDL_GetError() << '\n';
+    //   return 1;
+    // }
 
-    SDL_Window *window = SDL_CreateWindow(
-        "TTF Point Viewer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-        WIDTH, HEIGHT, SDL_WINDOW_SHOWN);
+    // SDL_Window *window = SDL_CreateWindow(
+    //     "TTF Point Viewer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+    //     WIDTH, HEIGHT, SDL_WINDOW_SHOWN);
 
-    if (!window) {
-      std::cerr << SDL_GetError() << '\n';
-      SDL_Quit();
-      return 1;
-    }
+    // if (!window) {
+    //   std::cerr << SDL_GetError() << '\n';
+    //   SDL_Quit();
+    //   return 1;
+    // }
 
-    // Force CPU software rendering.
-    SDL_Renderer *renderer =
-        SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+    // // Force CPU software rendering.
+    // SDL_Renderer *renderer =
+    //     SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
 
-    if (!renderer) {
-      std::cerr << SDL_GetError() << '\n';
-      SDL_DestroyWindow(window);
-      SDL_Quit();
-      return 1;
-    }
+    // if (!renderer) {
+    //   std::cerr << SDL_GetError() << '\n';
+    //   SDL_DestroyWindow(window);
+    //   SDL_Quit();
+    //   return 1;
+    // }
 
-    // Replace this example with your parsed TTF contours.
-    std::vector<std::vector<Pt>> contours = splitContour(gd);
+    // std::vector<std::vector<Pt>> contours = splitContour(gd);
 
-    bool running = true;
-    SDL_Event event;
+    // TEST ////////////////////////////////////////
+    // std::vector<std::vector<Pt>> example_contour = {{
+    //                                                     {10, 88, true},
+    //                                                     {20, 70, true},
+    //                                                 },
+    //                                                 {
 
-    while (running) {
-      while (SDL_PollEvent(&event)) {
-        if (event.type == SDL_QUIT) {
-          running = false;
-        }
-      }
-      SDL_SetRenderDrawColor(renderer, 17, 17, 27, 255);
-      SDL_RenderClear(renderer);
+    //                                                     {40, 90, false},
+    //                                                     {50, 80, false},
+    //                                                     {10, 88, true},
+    //                                                     {20, 70, true},
+    //                                                 }};
 
-      drawPoints(renderer, contours);
+    // std::vector<Contour> out = tbd(example_contour);
+    // for (const auto &c : out) {
+    //   std::cout << "contour\n";
+    //   for (const auto &s : c) {
+    //     std::cout << s.isCurve;
+    //     std::cout << std::endl;
+    //   }
+    // }
+    /////////////////////////////////////////////////
 
-      SDL_RenderPresent(renderer);
-    }
+    //   bool running = true;
+    //   SDL_Event event;
 
-    SDL_DestroyRenderer(renderer);
-    SDL_DestroyWindow(window);
-    SDL_Quit();
+    //   while (running) {
+    //     while (SDL_PollEvent(&event)) {
+    //       if (event.type == SDL_QUIT) {
+    //         running = false;
+    //       }
+    //     }
+    //     SDL_SetRenderDrawColor(renderer, 17, 17, 27, 255);
+    //     SDL_RenderClear(renderer);
+
+    //     drawPoints(renderer, contours);
+
+    //     SDL_RenderPresent(renderer);
+    //   }
+
+    //   SDL_DestroyRenderer(renderer);
+    //   SDL_DestroyWindow(window);
+    //   SDL_Quit();
 
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << "\n";
