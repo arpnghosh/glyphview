@@ -164,6 +164,36 @@ std::vector<uint32_t> readLoca(std::ifstream &file, const TableRecord &loca,
   return offsets;
 }
 
+std::vector<uint16_t> readHmtx(std::ifstream &file, const TableRecord &hmtx,
+                               const FontMetrics &metrics) {
+  require(metrics.numberOfHMetrics > 0 &&
+              metrics.numberOfHMetrics <= metrics.numGlyphs,
+          "invalid numberOfHMetrics");
+
+  const uint32_t longMetricBytes = uint32_t(metrics.numberOfHMetrics) * 4;
+  const uint32_t trailingLsbBytes =
+      uint32_t(metrics.numGlyphs - metrics.numberOfHMetrics) * 2;
+  require(hmtx.length >= longMetricBytes + trailingLsbBytes,
+          "hmtx table is too short");
+
+  std::vector<uint16_t> advanceWidths;
+  advanceWidths.reserve(metrics.numGlyphs);
+
+  seekTo(file, hmtx.offset);
+  for (uint16_t i = 0; i < metrics.numberOfHMetrics; ++i) {
+    advanceWidths.push_back(readU16BE(file));
+    readI16BE(file);
+  }
+
+  const uint16_t lastAdvance = advanceWidths.back();
+  for (uint16_t i = metrics.numberOfHMetrics; i < metrics.numGlyphs; ++i) {
+    advanceWidths.push_back(lastAdvance);
+    readI16BE(file);
+  }
+
+  return advanceWidths;
+}
+
 struct CmapEncodingRecord {
   uint16_t platformID;
   uint16_t encodingID;
@@ -348,12 +378,10 @@ struct glyphRange {
   int32_t length;
 };
 
-glyphRange
-glyphRangeForId(std::ifstream &file,
-                const std::unordered_map<std::string, TableRecord> &tables,
-                const FontMetrics &metrics, const int16_t glyphId) {
-  const TableRecord &loca = requiredTable(tables, "loca");
-  std::vector<uint32_t> offsets = readLoca(file, loca, metrics);
+glyphRange glyphRangeForId(const std::vector<uint32_t> &offsets,
+                           const uint16_t glyphId) {
+  require(size_t(glyphId) + 1 < offsets.size(),
+          "glyph id is out of loca range");
 
   glyphRange data;
 
@@ -375,7 +403,7 @@ struct glyphHeaderData {
 struct simpleGlyph {
   glyphHeaderData header;
   std::vector<int16_t> endPtsOfContours;
-  int16_t instructionLength;
+  uint16_t instructionLength;
   std::vector<int8_t> instructions;
   std::vector<int8_t> flags;
   std::vector<int> xCoordinates;
@@ -415,18 +443,27 @@ std::vector<int> readCoordinates(std::ifstream &file,
 }
 
 // struct compoundGlyph {};
-
 simpleGlyph parseGlyphData(std::ifstream &file, const glyphRange &range,
                            const TableRecord &glyph) {
+
+  simpleGlyph g{};
+  if (range.length == 0)
+    return g;
+  
   glyphHeaderData d;
   seekTo(file, glyph.offset + range.offset);
+
   d.numOfContours = readU16BE(file);
   d.xMin = readI16BE(file);
   d.yMin = readI16BE(file);
   d.xMax = readI16BE(file);
   d.yMax = readI16BE(file);
 
-  simpleGlyph g;
+  if (d.numOfContours < 0) {
+    g.header = d;
+    return g;
+  }
+
   uint16_t numPoints = 0;
 
   g.header = d;
@@ -465,14 +502,16 @@ struct Pt {
   bool on; // outline passes through the point or not
 };
 
-struct Segment {
-  bool isCurve;
-  Pt p0;
-  Pt c;
-  Pt p1;
+struct Quad {
+  Pt p0, c, p1;
 };
 
-using Contour = std::vector<Segment>;
+// struct Segment {
+//   bool isCurve;
+//   Pt p0, c, p1;
+// };
+
+// using Contour = std::vector<Segment>;
 
 std::vector<std::vector<Pt>> splitContour(const simpleGlyph &g) {
   std::vector<std::vector<Pt>> out;
@@ -497,7 +536,7 @@ std::vector<Pt> rotatePts(std::vector<Pt> in) {
   for (size_t i = 0; i < in.size(); i++) {
     if (in[i].on) {
       std::rotate(in.begin(), in.begin() + i, in.end());
-      break;
+      return in;
     }
   }
 
@@ -510,15 +549,16 @@ std::vector<Pt> rotatePts(std::vector<Pt> in) {
   return in;
 }
 
-std::vector<Contour> buildContours(std::vector<std::vector<Pt>> Pts) {
+std::vector<Quad> buildContours(std::vector<std::vector<Pt>> Pts) {
 
-  std::vector<Contour> contours;
+  require(Pts.empty(), "skip empty contours");
+
+  std::vector<Quad> quads;
 
   for (size_t i = 0; i < Pts.size(); i++) {
 
     std::vector<Pt> pts = rotatePts(Pts[i]);
     pts.push_back(pts[0]);
-    std::vector<Segment> seg;
 
     int j = 1;
     int n = pts.size();
@@ -527,22 +567,23 @@ std::vector<Contour> buildContours(std::vector<std::vector<Pt>> Pts) {
     while (j < n) {
       if (pts[j].on) {
         // current --- next : Line Segment
-        Segment s;
-        s.isCurve = false;
-        s.p0 = cur;
-        s.p1 = pts[j];
-        seg.push_back(s);
+        Quad q;
+        // s.isCurve = false;
+        q.p0 = cur;
+        q.p1 = pts[j];
+        q.c = {(q.p0.x + q.p1.x) * 0.5f, (q.p0.y + q.p1.y) * 0.5f, false};
+        quads.push_back(q);
         cur = pts[j];
         j++;
       } else {
         // on -- off -- on
         if (pts[j + 1].on) {
-          Segment s;
-          s.isCurve = true;
-          s.p0 = cur;
-          s.c = pts[j];
-          s.p1 = pts[j + 1];
-          seg.push_back(s);
+          Quad q;
+          // s.isCurve = true;
+          q.p0 = cur;
+          q.c = pts[j];
+          q.p1 = pts[j + 1];
+          quads.push_back(q);
 
           cur = pts[j + 1];
           j += 2;
@@ -554,21 +595,78 @@ std::vector<Contour> buildContours(std::vector<std::vector<Pt>> Pts) {
           m.y = (pts[j].y + pts[j + 1].y) / 2.0f;
           m.on = true;
 
-          Segment s;
-          s.isCurve = true;
-          s.p0 = cur;
-          s.c = pts[j];
-          s.p1 = m;
-          seg.push_back(s);
+          Quad q;
+          // s.isCurve = true;
+          q.p0 = cur;
+          q.c = pts[j];
+          q.p1 = m;
+          quads.push_back(q);
 
           cur = m;
           j++;
         }
       }
     }
-    contours.push_back(seg);
   }
-  return contours;
+  return quads;
+}
+
+struct Band {
+  std::vector<int> byMaxDesc; // for positive-direction rays
+  std::vector<int> byMinAsc;  // for negative-direction rays
+};
+
+std::vector<Band> buildBands(const std::vector<Quad> &q, bool horizontal,
+                             float pad = 0.0f) {
+
+  float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
+  for (const Quad &qd : q) {
+    for (const Pt *p : {&qd.p0, &qd.c, &qd.p1}) {
+      minX = std::min(minX, p->x);
+      maxX = std::max(maxX, p->x);
+      minY = std::min(minY, p->y);
+      maxY = std::max(maxY, p->y);
+    }
+  }
+
+  float lo = horizontal ? minY : minX;
+  float hi = horizontal ? maxY : maxX;
+  if (q.empty() || !(hi > lo)) {
+    hi = lo + 1.0f;
+  }
+
+  int nBands = std::clamp((int)q.size() / 4 + 1, 1, 16);
+  std::vector<Band> bands(nBands);
+  float w = (hi - lo) / nBands;
+
+  auto across = [&](const Pt &p) { return horizontal ? p.y : p.x; };
+  auto along = [&](const Pt &p) { return horizontal ? p.x : p.y; };
+
+  std::vector<float> maxAlong(q.size()), minAlong(q.size());
+
+  for (int i = 0; i < (int)q.size(); i++) {
+    float a0 = std::min({across(q[i].p0), across(q[i].c), across(q[i].p1)});
+    float a1 = std::max({across(q[i].p0), across(q[i].c), across(q[i].p1)});
+    minAlong[i] = std::min({along(q[i].p0), along(q[i].c), along(q[i].p1)});
+    maxAlong[i] = std::max({along(q[i].p0), along(q[i].c), along(q[i].p1)});
+
+    if (a0 == a1)
+      continue; // parallel to the ray: never contributes
+
+    int first = std::clamp((int)std::floor((a0 - pad - lo) / w), 0, nBands - 1);
+    int last = std::clamp((int)std::floor((a1 + pad - lo) / w), 0, nBands - 1);
+    for (int b = first; b <= last; b++) {
+      bands[b].byMaxDesc.push_back(i);
+      bands[b].byMinAsc.push_back(i);
+    }
+  }
+  for (auto &b : bands) {
+    std::sort(b.byMaxDesc.begin(), b.byMaxDesc.end(),
+              [&](int a, int c) { return maxAlong[a] > maxAlong[c]; });
+    std::sort(b.byMinAsc.begin(), b.byMinAsc.end(),
+              [&](int a, int c) { return minAlong[a] < minAlong[c]; });
+  }
+  return bands;
 }
 
 // constexpr int WIDTH = 800;
@@ -622,10 +720,10 @@ int main() {
     std::cout << "indexToLocFormat: " << metrics.indexToLocFormat << "\n";
     std::cout << "numGlyphs: " << metrics.numGlyphs << "\n";
 
-    // std::vector<uint32_t> loca = readLoca(file, requiredTable(tables,
-    // "loca"), metrics); for (size_t i = 0; i < std::min<size_t>(10,
-    // loca.size()); i++) { std::cout << "  " << i << ": " << loca[i] << "\n";
-    // }
+    const std::vector<uint32_t> locaOffsets =
+        readLoca(file, requiredTable(tables, "loca"), metrics);
+    const std::vector<uint16_t> advanceWidths =
+        readHmtx(file, requiredTable(tables, "hmtx"), metrics);
 
     std::vector<CmapEncodingRecord> cmapEncodingRecords =
         readCmap(file, requiredTable(tables, "cmap"));
@@ -644,10 +742,10 @@ int main() {
         getGlyphId(file, format4Table, sampleCodepoint);
     std::cout << "glyph ID for 'A': " << sampleGlyphId << "\n";
 
-    glyphRange glyphRangeData =
-        glyphRangeForId(file, tables, metrics, sampleGlyphId);
+    glyphRange glyphRangeData = glyphRangeForId(locaOffsets, sampleGlyphId);
     std::cout << "glyph offset: " << glyphRangeData.offset << "\n";
     std::cout << "glyph length: " << glyphRangeData.length << "\n";
+    std::cout << "advance width: " << advanceWidths[sampleGlyphId] << "\n";
 
     simpleGlyph gd =
         parseGlyphData(file, glyphRangeData, requiredTable(tables, "glyf"));
@@ -709,6 +807,11 @@ int main() {
     if (gd.yCoordinates.empty()) {
       std::cerr << "Warning: no y coordinates\n";
     }
+
+    std::vector<Quad> quads = buildContours(splitContour(gd));
+
+    std::vector<Band> Hbands = buildBands(quads, true);
+    std::vector<Band> Vbands = buildBands(quads, false);
 
     // if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     //   std::cerr << SDL_GetError() << '\n';
