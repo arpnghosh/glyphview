@@ -1,6 +1,8 @@
 #include <SDL2/SDL.h>
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -449,7 +451,7 @@ simpleGlyph parseGlyphData(std::ifstream &file, const glyphRange &range,
   simpleGlyph g{};
   if (range.length == 0)
     return g;
-  
+
   glyphHeaderData d;
   seekTo(file, glyph.offset + range.offset);
 
@@ -616,8 +618,21 @@ struct Band {
   std::vector<int> byMinAsc;  // for negative-direction rays
 };
 
-std::vector<Band> buildBands(const std::vector<Quad> &q, bool horizontal,
-                             float pad = 0.0f) {
+struct BandSet {
+  std::vector<Band> bands;
+  float lo = 0.0f;
+  float invWidth = 1.0f;
+  int n = 1;
+
+  // Band index of a coordinate
+  int indexOf(float v) const {
+    int i = (int)std::floor((v - lo) * invWidth);
+    return std::clamp(i, 0, n - 1);
+  }
+};
+
+BandSet buildBands(const std::vector<Quad> &q, bool horizontal,
+                   float pad = 0.0f) {
 
   float minX = 1e30f, maxX = -1e30f, minY = 1e30f, maxY = -1e30f;
   for (const Quad &qd : q) {
@@ -631,13 +646,19 @@ std::vector<Band> buildBands(const std::vector<Quad> &q, bool horizontal,
 
   float lo = horizontal ? minY : minX;
   float hi = horizontal ? maxY : maxX;
+
   if (q.empty() || !(hi > lo)) {
+    lo = q.empty() ? 0.0f : lo;
     hi = lo + 1.0f;
   }
 
   int nBands = std::clamp((int)q.size() / 4 + 1, 1, 16);
-  std::vector<Band> bands(nBands);
-  float w = (hi - lo) / nBands;
+
+  BandSet set;
+  set.n = nBands;
+  set.lo = lo;
+  set.invWidth = nBands / (hi - lo);
+  set.bands.resize(nBands);
 
   auto across = [&](const Pt &p) { return horizontal ? p.y : p.x; };
   auto along = [&](const Pt &p) { return horizontal ? p.x : p.y; };
@@ -653,20 +674,164 @@ std::vector<Band> buildBands(const std::vector<Quad> &q, bool horizontal,
     if (a0 == a1)
       continue; // parallel to the ray: never contributes
 
-    int first = std::clamp((int)std::floor((a0 - pad - lo) / w), 0, nBands - 1);
-    int last = std::clamp((int)std::floor((a1 + pad - lo) / w), 0, nBands - 1);
+    // int first = std::clamp((int)std::floor((a0 - pad - lo) / w), 0, nBands -
+    // 1); int last = std::clamp((int)std::floor((a1 + pad - lo) / w), 0, nBands
+    // - 1);
+    int first = set.indexOf(a0 - pad);
+    int last = set.indexOf(a1 + pad);
     for (int b = first; b <= last; b++) {
-      bands[b].byMaxDesc.push_back(i);
-      bands[b].byMinAsc.push_back(i);
+      set.bands[b].byMaxDesc.push_back(i);
+      set.bands[b].byMinAsc.push_back(i);
     }
   }
-  for (auto &b : bands) {
+  for (auto &b : set.bands) {
     std::sort(b.byMaxDesc.begin(), b.byMaxDesc.end(),
               [&](int a, int c) { return maxAlong[a] > maxAlong[c]; });
     std::sort(b.byMinAsc.begin(), b.byMinAsc.end(),
               [&](int a, int c) { return minAlong[a] < minAlong[c]; });
   }
-  return bands;
+  return set;
+}
+
+struct Roots {
+  float t1, t2;
+  bool valid;
+};
+
+float sat(float x) { return std::fmin(std::fmax(x, 0.0f), 1.0f); }
+
+Roots solveQuadratic(float y0, float y1, float y2) {
+  float a = y0 - 2.0f * y1 + y2;
+  float b = y0 - y1;
+  float c = y0;
+
+  if (a == 0.0f) {
+    if (b == 0.0f)
+      return {0.0f, 0.0f, false};
+
+    float t = c / (2.0f * b);
+    return {t, t, true};
+  }
+
+  float disc = b * b - a * c;
+
+  if (disc < 0.0f)
+    return {b / a, b / a, true};
+
+  float s = std::sqrt(disc);
+  if (b > 0.0f)
+    return {c / (b + s), (b + s) / a, true};
+  if (b < 0.0f)
+    return {(b - s) / a, c / (b - s), true};
+  return {-s / a, s / a, true};
+}
+
+uint32_t rootCode(float y0, float y1, float y2) {
+  return ((y0 > 0.0f) ? 2u : 0u) | ((y1 > 0.0f) ? 4u : 0u) |
+         ((y2 > 0.0f) ? 8u : 0u);
+}
+
+uint32_t eligibleRoots(float y0, float y1, float y2) {
+  return 0x2E74u >> rootCode(y0, y1, y2) & 3u;
+}
+
+struct RayResult {
+  float cov = 0.0f;
+  float weight = 0.0f;
+};
+
+struct Vec2 {
+  float x, y;
+};
+
+struct Curve {
+  Vec2 p0, p1, p2;
+};
+
+RayResult castRay(const Curve *curves, size_t n, Vec2 o, float m,
+                  bool vertical) {
+  RayResult r;
+  for (size_t i = 0; i < n; ++i) {
+    const Curve &c = curves[i];
+    float u0, u1, u2, v0, v1, v2; // u: along the ray, v: across it
+    if (!vertical) {
+      u0 = c.p0.x - o.x;
+      u1 = c.p1.x - o.x;
+      u2 = c.p2.x - o.x;
+      v0 = c.p0.y - o.y;
+      v1 = c.p1.y - o.y;
+      v2 = c.p2.y - o.y;
+    } else {
+      u0 = c.p0.y - o.y;
+      u1 = c.p1.y - o.y;
+      u2 = c.p2.y - o.y;
+      v0 = c.p0.x - o.x;
+      v1 = c.p1.x - o.x;
+      v2 = c.p2.x - o.x;
+    }
+
+    uint32_t code = eligibleRoots(v0, v1, v2);
+    if (!code)
+      continue;
+
+    Roots t = solveQuadratic(v0, v1, v2);
+    if (code == 3u && t.t1 == t.t2)
+      continue;
+
+    auto U = [&](float tt) {
+      float s = 1.0f - tt;
+      return s * s * u0 + 2.0f * s * tt * u1 + tt * tt * u2;
+    };
+
+    if (code & 1u) {
+      float x = m * U(t.t1);
+      r.cov += sat(x + 0.5f);
+      r.weight = std::fmax(r.weight, sat(1.0f - std::fabs(x) * 2.0f));
+    }
+    if (code & 2u) {
+      float x = m * U(t.t2);
+      r.cov -= sat(x + 0.5f);
+      r.weight = std::fmax(r.weight, sat(1.0f - std::fabs(x) * 2.0f));
+    }
+  }
+  if (vertical)
+    r.cov = -r.cov; // swapping x/y is a reflection, which flips winding
+  return r;
+}
+
+inline float coverage(const Curve *curves, size_t n, Vec2 o, float m) {
+  RayResult h = castRay(curves, n, o, m, false);
+  RayResult v = castRay(curves, n, o, m, true);
+  float w = std::fmax(h.weight + v.weight, 1.0f / 65536.0f);
+  float weighted = std::fabs(h.cov * h.weight + v.cov * v.weight) / w;
+  float fallback = std::fmin(std::fabs(h.cov), std::fabs(v.cov));
+  return sat(std::fmax(weighted, fallback));
+}
+
+struct GlyphData {
+  std::vector<Quad> quads; // em space
+  BandSet hBands;          // horizontal strips (used by horizontal rays)
+  BandSet vBands;          // vertical strips   (used by vertical rays)
+  std::vector<int> all;    // 0..N-1, the "no bands" candidate list
+};
+
+GlyphData prepareGlyph(const std::vector<Quad> &fontUnitQuads,
+                       float unitsPerEm) {
+  GlyphData g;
+  g.quads = fontUnitQuads;
+  const float s = 1.0f / unitsPerEm;
+  for (Quad &c : g.quads) {
+    for (Pt *p : {&c.p0, &c.c, &c.p1}) {
+      p->x *= s;
+      p->y *= s;
+    }
+  }
+  g.hBands = buildBands(g.quads, true);
+  g.vBands = buildBands(g.quads, false);
+  g.all.resize(g.quads.size());
+  for (size_t i = 0; i < g.all.size(); i++)
+    g.all[i] = (int)i;
+  return g;
 }
 
 // constexpr int WIDTH = 800;
@@ -810,8 +975,10 @@ int main() {
 
     std::vector<Quad> quads = buildContours(splitContour(gd));
 
-    std::vector<Band> Hbands = buildBands(quads, true);
-    std::vector<Band> Vbands = buildBands(quads, false);
+    // TODO: DO somethings with bandSet data
+    // std::vector<Band> Hbands = buildBands(quads, true);
+    // std::vector<Band> Vbands = buildBands(quads, false);
+    //
 
     // if (SDL_Init(SDL_INIT_VIDEO) != 0) {
     //   std::cerr << SDL_GetError() << '\n';
