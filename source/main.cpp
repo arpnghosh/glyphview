@@ -1,11 +1,11 @@
-#include <SDL2/SDL.h>
+#include <SDL3/SDL.h>
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
-#include <iomanip>
 #include <iostream>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -461,6 +461,7 @@ simpleGlyph parseGlyphData(std::ifstream &file, const glyphRange &range,
   d.xMax = readI16BE(file);
   d.yMax = readI16BE(file);
 
+  // TODO: Compound Glyphs
   if (d.numOfContours < 0) {
     g.header = d;
     return g;
@@ -552,12 +553,16 @@ std::vector<Pt> rotatePts(std::vector<Pt> in) {
 }
 
 std::vector<Quad> buildContours(std::vector<std::vector<Pt>> Pts) {
-
-  require(Pts.empty(), "skip empty contours");
+  if (Pts.empty()) {
+    return {};
+  }
 
   std::vector<Quad> quads;
 
   for (size_t i = 0; i < Pts.size(); i++) {
+    if (Pts[i].empty()) {
+      continue;
+    }
 
     std::vector<Pt> pts = rotatePts(Pts[i]);
     pts.push_back(pts[0]);
@@ -613,6 +618,7 @@ std::vector<Quad> buildContours(std::vector<std::vector<Pt>> Pts) {
   return quads;
 }
 
+/* Band optimization (disabled for now)
 struct Band {
   std::vector<int> byMaxDesc; // for positive-direction rays
   std::vector<int> byMinAsc;  // for negative-direction rays
@@ -674,9 +680,6 @@ BandSet buildBands(const std::vector<Quad> &q, bool horizontal,
     if (a0 == a1)
       continue; // parallel to the ray: never contributes
 
-    // int first = std::clamp((int)std::floor((a0 - pad - lo) / w), 0, nBands -
-    // 1); int last = std::clamp((int)std::floor((a1 + pad - lo) / w), 0, nBands
-    // - 1);
     int first = set.indexOf(a0 - pad);
     int last = set.indexOf(a1 + pad);
     for (int b = first; b <= last; b++) {
@@ -692,6 +695,7 @@ BandSet buildBands(const std::vector<Quad> &q, bool horizontal,
   }
   return set;
 }
+*/
 
 struct Roots {
   float t1, t2;
@@ -809,248 +813,450 @@ inline float coverage(const Curve *curves, size_t n, Vec2 o, float m) {
 }
 
 struct GlyphData {
-  std::vector<Quad> quads; // em space
-  BandSet hBands;          // horizontal strips (used by horizontal rays)
-  BandSet vBands;          // vertical strips   (used by vertical rays)
-  std::vector<int> all;    // 0..N-1, the "no bands" candidate list
+  std::vector<Curve> curves; // em space
+  float minX = 0.0f, minY = 0.0f, maxX = 0.0f, maxY = 0.0f;
+  float advance = 0.0f;
+  // Band optimization (disabled for now):
+  // BandSet hBands;
+  // BandSet vBands;
+  // std::vector<int> all;
 };
 
-GlyphData prepareGlyph(const std::vector<Quad> &fontUnitQuads,
-                       float unitsPerEm) {
+GlyphData prepareGlyph(const std::vector<Quad> &fontUnitQuads, float unitsPerEm,
+                       float advanceEm) {
   GlyphData g;
-  g.quads = fontUnitQuads;
+  g.advance = advanceEm;
+  g.curves.reserve(fontUnitQuads.size());
+
   const float s = 1.0f / unitsPerEm;
-  for (Quad &c : g.quads) {
-    for (Pt *p : {&c.p0, &c.c, &c.p1}) {
-      p->x *= s;
-      p->y *= s;
+  float minX = 1e30f, minY = 1e30f, maxX = -1e30f, maxY = -1e30f;
+
+  for (const Quad &q : fontUnitQuads) {
+    Curve c;
+    c.p0 = {q.p0.x * s, q.p0.y * s};
+    c.p1 = {q.c.x * s, q.c.y * s};
+    c.p2 = {q.p1.x * s, q.p1.y * s};
+    g.curves.push_back(c);
+
+    for (const Vec2 &p : {c.p0, c.p1, c.p2}) {
+      minX = std::fmin(minX, p.x);
+      maxX = std::fmax(maxX, p.x);
+      minY = std::fmin(minY, p.y);
+      maxY = std::fmax(maxY, p.y);
     }
   }
-  g.hBands = buildBands(g.quads, true);
-  g.vBands = buildBands(g.quads, false);
-  g.all.resize(g.quads.size());
-  for (size_t i = 0; i < g.all.size(); i++)
-    g.all[i] = (int)i;
+
+  if (!g.curves.empty()) {
+    g.minX = minX;
+    g.minY = minY;
+    g.maxX = maxX;
+    g.maxY = maxY;
+  }
+
+  // Band optimization (disabled for now):
+  // g.hBands = buildBands(emQuads, true);
+  // g.vBands = buildBands(emQuads, false);
+  // g.all.resize(g.curves.size());
+  // for (size_t i = 0; i < g.all.size(); i++)
+  //   g.all[i] = (int)i;
   return g;
 }
 
-// constexpr int WIDTH = 800;
-// constexpr int HEIGHT = 800;
+std::vector<uint32_t> decodeUtf8(const std::string &s) {
+  std::vector<uint32_t> out;
+  size_t i = 0;
+  while (i < s.size()) {
+    uint8_t b0 = static_cast<uint8_t>(s[i]);
+    if (b0 < 0x80) {
+      out.push_back(b0);
+      i += 1;
+    } else if ((b0 & 0xE0) == 0xC0 && i + 1 < s.size()) {
+      uint32_t cp =
+          ((b0 & 0x1Fu) << 6) | (static_cast<uint8_t>(s[i + 1]) & 0x3Fu);
+      out.push_back(cp);
+      i += 2;
+    } else if ((b0 & 0xF0) == 0xE0 && i + 2 < s.size()) {
+      uint32_t cp = ((b0 & 0x0Fu) << 12) |
+                    ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 6) |
+                    (static_cast<uint8_t>(s[i + 2]) & 0x3Fu);
+      out.push_back(cp);
+      i += 3;
+    } else if ((b0 & 0xF8) == 0xF0 && i + 3 < s.size()) {
+      uint32_t cp = ((b0 & 0x07u) << 18) |
+                    ((static_cast<uint8_t>(s[i + 1]) & 0x3Fu) << 12) |
+                    ((static_cast<uint8_t>(s[i + 2]) & 0x3Fu) << 6) |
+                    (static_cast<uint8_t>(s[i + 3]) & 0x3Fu);
+      out.push_back(cp);
+      i += 4;
+    } else {
+      i += 1;
+    }
+  }
+  return out;
+}
 
-// constexpr float SCALE = 0.5f;
-// constexpr float OFFSET_X = 100.0f;
-// constexpr float BASELINE_Y = 650.0f;
+void popUtf8Char(std::string &s) {
+  while (!s.empty()) {
+    uint8_t back = static_cast<uint8_t>(s.back());
+    s.pop_back();
+    if ((back & 0xC0) != 0x80) {
+      break;
+    }
+  }
+}
 
-// void drawPoints(SDL_Renderer *renderer,
-//                 const std::vector<std::vector<Pt>> &contours) {
-//   for (const auto &contour : contours) {
-//     for (const Pt &p : contour) {
-//       int x = static_cast<int>(OFFSET_X + p.x * SCALE);
-//       int y = static_cast<int>(BASELINE_Y - p.y * SCALE);
+struct FontContext {
+  std::ifstream file;
+  FontMetrics metrics;
+  TableRecord glyfTable;
+  std::vector<uint32_t> locaOffsets;
+  std::vector<uint16_t> advanceWidths;
+  format4 cmap4;
+  std::unordered_map<uint16_t, GlyphData> cache;
 
-//       if (p.on) {
-//         // On-curve points: blue
-//         SDL_SetRenderDrawColor(renderer, 0, 0, 255, 255);
-//       } else {
-//         // Off-curve control points: red
-//         SDL_SetRenderDrawColor(renderer, 255, 0, 0, 255);
-//       }
-
-//       SDL_RenderDrawPoint(renderer, x, y);
-//     }
-//   }
-// }
-
-int main() {
-  try {
-    std::ifstream file("../fonts/IoskeleyMono.ttf", std::ios::binary);
-    require(bool(file), "failed to find the font file");
-
-    OffsetTable offset = readOffsetTable(file);
-
-    std::cout << "sfnt version: 0x" << std::hex << std::setw(8)
-              << std::setfill('0') << offset.sfntVersion << std::dec << "\n";
-    std::cout << "num tables: " << offset.numTables << "\n";
-
-    auto tables = readTableDirectory(file, offset.numTables);
-
-    for (const auto &[tag, record] : tables) {
-      std::cout << "tag=" << tag << " offset=" << record.offset
-                << " length=" << record.length
-                << " checksum=" << record.checksum << "\n";
+  const GlyphData &getGlyph(uint32_t codepoint) {
+    uint16_t cp =
+        (codepoint <= 0xFFFFu) ? static_cast<uint16_t>(codepoint) : 0u;
+    auto it = cache.find(cp);
+    if (it != cache.end()) {
+      return it->second;
     }
 
-    FontMetrics metrics = readMetrics(file, tables);
-    std::cout << "unitsPerEm: " << metrics.unitsPerEm << "\n";
-    std::cout << "indexToLocFormat: " << metrics.indexToLocFormat << "\n";
-    std::cout << "numGlyphs: " << metrics.numGlyphs << "\n";
-
-    const std::vector<uint32_t> locaOffsets =
-        readLoca(file, requiredTable(tables, "loca"), metrics);
-    const std::vector<uint16_t> advanceWidths =
-        readHmtx(file, requiredTable(tables, "hmtx"), metrics);
-
-    std::vector<CmapEncodingRecord> cmapEncodingRecords =
-        readCmap(file, requiredTable(tables, "cmap"));
-
-    CmapEncodingRecord cmapFormat4 = readCmapFormat4(
-        file, requiredTable(tables, "cmap"), cmapEncodingRecords);
-
-    std::cout << "offset :" << cmapFormat4.offset << std::endl
-              << "encodingID :" << cmapFormat4.encodingID << std::endl
-              << "platformID:" << cmapFormat4.platformID << std::endl;
-
-    format4 format4Table =
-        readCmapFormat4(file, requiredTable(tables, "cmap"), cmapFormat4);
-    const uint16_t sampleCodepoint = static_cast<uint16_t>('B');
-    const uint16_t sampleGlyphId =
-        getGlyphId(file, format4Table, sampleCodepoint);
-    std::cout << "glyph ID for 'A': " << sampleGlyphId << "\n";
-
-    glyphRange glyphRangeData = glyphRangeForId(locaOffsets, sampleGlyphId);
-    std::cout << "glyph offset: " << glyphRangeData.offset << "\n";
-    std::cout << "glyph length: " << glyphRangeData.length << "\n";
-    std::cout << "advance width: " << advanceWidths[sampleGlyphId] << "\n";
-
-    simpleGlyph gd =
-        parseGlyphData(file, glyphRangeData, requiredTable(tables, "glyf"));
-
-    // Output glyph header
-    std::cout << "Glyph header:\n";
-    std::cout << "  numOfContours: " << gd.header.numOfContours << "\n";
-    std::cout << "  xMin: " << gd.header.xMin << "\n";
-    std::cout << "  yMin: " << gd.header.yMin << "\n";
-    std::cout << "  xMax: " << gd.header.xMax << "\n";
-    std::cout << "  yMax: " << gd.header.yMax << "\n";
-
-    // Check header abnormalities
-    if (gd.header.numOfContours == 0) {
-      std::cerr << "Warning: glyph has 0 contours\n";
-    }
-    if (gd.header.xMin >= gd.header.xMax) {
-      std::cerr << "Warning: invalid xMin >= xMax\n";
-    }
-    if (gd.header.yMin >= gd.header.yMax) {
-      std::cerr << "Warning: invalid yMin >= yMax\n";
-    }
-
-    // Output contour end points
-    std::cout << "Contour end points (" << gd.endPtsOfContours.size() << "):\n";
-    for (size_t i = 0; i < gd.endPtsOfContours.size(); i++) {
-      std::cout << "  [" << i << "]: " << gd.endPtsOfContours[i] << "\n";
-    }
-    if (gd.endPtsOfContours.empty()) {
-      std::cerr << "Warning: no contour end points\n";
-    }
-
-    // Output flags
-    std::cout << "Flags (" << gd.flags.size() << "):\n";
-    for (size_t i = 0; i < gd.flags.size(); i++) {
-      std::cout << "  [" << i << "]: 0x" << std::hex << (int)gd.flags[i]
-                << std::dec << "\n";
-    }
-    if (gd.flags.empty()) {
-      std::cerr << "Warning: no flags\n";
-    }
-
-    // Output x coordinates
-    std::cout << "X coordinates (" << gd.xCoordinates.size() << "):";
-    for (size_t i = 0; i < gd.xCoordinates.size(); i++) {
-      std::cout << " " << gd.xCoordinates[i];
-    }
-    std::cout << "\n";
-    if (gd.xCoordinates.empty()) {
-      std::cerr << "Warning: no x coordinates\n";
-    }
-
-    // Output y coordinates
-    std::cout << "Y coordinates (" << gd.yCoordinates.size() << "):";
-    for (size_t i = 0; i < gd.yCoordinates.size(); i++) {
-      std::cout << " " << gd.yCoordinates[i];
-    }
-    std::cout << "\n";
-    if (gd.yCoordinates.empty()) {
-      std::cerr << "Warning: no y coordinates\n";
-    }
-
+    uint16_t glyphId = getGlyphId(file, cmap4, cp);
+    glyphRange range = glyphRangeForId(locaOffsets, glyphId);
+    simpleGlyph gd = parseGlyphData(file, range, glyfTable);
     std::vector<Quad> quads = buildContours(splitContour(gd));
+    float adv = float(advanceWidths[glyphId]) / float(metrics.unitsPerEm);
+    GlyphData data = prepareGlyph(quads, float(metrics.unitsPerEm), adv);
 
-    // TODO: DO somethings with bandSet data
-    // std::vector<Band> Hbands = buildBands(quads, true);
-    // std::vector<Band> Vbands = buildBands(quads, false);
-    //
+    auto [inserted, _] = cache.emplace(cp, std::move(data));
+    return inserted->second;
+  }
+};
 
-    // if (SDL_Init(SDL_INIT_VIDEO) != 0) {
-    //   std::cerr << SDL_GetError() << '\n';
-    //   return 1;
-    // }
+void renderTextToRGBA(FontContext &font, const std::string &text, int width,
+                      int height, float panX, float panY, float zoom,
+                      float lineHeight, std::vector<float> &covBuf,
+                      std::vector<uint8_t> &rgba) {
+  const size_t pixelCount =
+      static_cast<size_t>(width) * static_cast<size_t>(height);
+  covBuf.assign(pixelCount, 0.0f);
+  rgba.resize(pixelCount * 4);
 
-    // SDL_Window *window = SDL_CreateWindow(
-    //     "TTF Point Viewer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-    //     WIDTH, HEIGHT, SDL_WINDOW_SHOWN);
+  const float spaceAdv = font.getGlyph(' ').advance;
+  const std::vector<uint32_t> codepoints = decodeUtf8(text);
 
-    // if (!window) {
-    //   std::cerr << SDL_GetError() << '\n';
-    //   SDL_Quit();
-    //   return 1;
-    // }
+  float penX = 0.0f;
+  float penY = 0.0f;
 
-    // // Force CPU software rendering.
-    // SDL_Renderer *renderer =
-    //     SDL_CreateRenderer(window, -1, SDL_RENDERER_SOFTWARE);
+  for (uint32_t cp : codepoints) {
+    if (cp == '\n') {
+      penX = 0.0f;
+      penY -= lineHeight;
+      continue;
+    }
+    if (cp == '\t') {
+      penX += spaceAdv * 4.0f;
+      continue;
+    }
 
-    // if (!renderer) {
-    //   std::cerr << SDL_GetError() << '\n';
-    //   SDL_DestroyWindow(window);
-    //   SDL_Quit();
-    //   return 1;
-    // }
+    const GlyphData &g = font.getGlyph(cp);
+    if (!g.curves.empty()) {
+      float sx0 = panX + (penX + g.minX) * zoom - 1.0f;
+      float sx1 = panX + (penX + g.maxX) * zoom + 1.0f;
+      float sy0 = panY - (penY + g.maxY) * zoom - 1.0f;
+      float sy1 = panY - (penY + g.minY) * zoom + 1.0f;
 
-    // std::vector<std::vector<Pt>> contours = splitContour(gd);
+      int px0 = std::max(0, static_cast<int>(std::floor(sx0)));
+      int px1 = std::min(width - 1, static_cast<int>(std::ceil(sx1)));
+      int py0 = std::max(0, static_cast<int>(std::floor(sy0)));
+      int py1 = std::min(height - 1, static_cast<int>(std::ceil(sy1)));
 
-    // TEST ////////////////////////////////////////
-    // std::vector<std::vector<Pt>> example_contour = {{
-    //                                                     {10, 88, true},
-    //                                                     {20, 70, true},
-    //                                                 },
-    //                                                 {
+      const float invZoom = 1.0f / zoom;
+      for (int py = py0; py <= py1; ++py) {
+        float oy = (panY - (py + 0.5f)) * invZoom - penY;
+        size_t rowOffset = static_cast<size_t>(py) * static_cast<size_t>(width);
+        for (int px = px0; px <= px1; ++px) {
+          float ox = ((px + 0.5f) - panX) * invZoom - penX;
+          float c = coverage(g.curves.data(), g.curves.size(), {ox, oy}, zoom);
+          if (c > 0.0f) {
+            covBuf[rowOffset + static_cast<size_t>(px)] =
+                sat(covBuf[rowOffset + static_cast<size_t>(px)] + c);
+          }
+        }
+      }
+    }
 
-    //                                                     {40, 90, false},
-    //                                                     {50, 80, false},
-    //                                                     {10, 88, true},
-    //                                                     {20, 70, true},
-    //                                                 }};
+    penX += g.advance;
+  }
 
-    // std::vector<Contour> out = tbd(example_contour);
-    // for (const auto &c : out) {
-    //   std::cout << "contour\n";
-    //   for (const auto &s : c) {
-    //     std::cout << s.isCurve;
-    //     std::cout << std::endl;
-    //   }
-    // }
-    /////////////////////////////////////////////////
+  constexpr float bgR = 17.0f, bgG = 17.0f, bgB = 27.0f;
+  constexpr float fgR = 240.0f, fgG = 244.0f, fgB = 255.0f;
 
-    //   bool running = true;
-    //   SDL_Event event;
+  for (size_t i = 0; i < pixelCount; ++i) {
+    float c = covBuf[i];
+    rgba[i * 4 + 0] = static_cast<uint8_t>(bgR + c * (fgR - bgR) + 0.5f);
+    rgba[i * 4 + 1] = static_cast<uint8_t>(bgG + c * (fgG - bgG) + 0.5f);
+    rgba[i * 4 + 2] = static_cast<uint8_t>(bgB + c * (fgB - bgB) + 0.5f);
+    rgba[i * 4 + 3] = 255;
+  }
+}
 
-    //   while (running) {
-    //     while (SDL_PollEvent(&event)) {
-    //       if (event.type == SDL_QUIT) {
-    //         running = false;
-    //       }
-    //     }
-    //     SDL_SetRenderDrawColor(renderer, 17, 17, 27, 255);
-    //     SDL_RenderClear(renderer);
+int main(int argc, char **argv) {
+  try {
+    FontContext font;
+    if (argc > 1) {
+      font.file.open(argv[1], std::ios::binary);
+    } else {
+      font.file.open("../fonts/IoskeleyMono.ttf", std::ios::binary);
+      if (!font.file) {
+        font.file.open("fonts/IoskeleyMono.ttf", std::ios::binary);
+      }
+    }
+    require(bool(font.file), "failed to find the font file");
 
-    //     drawPoints(renderer, contours);
+    OffsetTable offset = readOffsetTable(font.file);
+    auto tables = readTableDirectory(font.file, offset.numTables);
+    font.metrics = readMetrics(font.file, tables);
+    font.glyfTable = requiredTable(tables, "glyf");
+    font.locaOffsets =
+        readLoca(font.file, requiredTable(tables, "loca"), font.metrics);
+    font.advanceWidths =
+        readHmtx(font.file, requiredTable(tables, "hmtx"), font.metrics);
 
-    //     SDL_RenderPresent(renderer);
-    //   }
+    std::vector<CmapEncodingRecord> cmapRecords =
+        readCmap(font.file, requiredTable(tables, "cmap"));
+    CmapEncodingRecord cmapFormat4Record =
+        readCmapFormat4(font.file, requiredTable(tables, "cmap"), cmapRecords);
+    font.cmap4 = readCmapFormat4(font.file, requiredTable(tables, "cmap"),
+                                 cmapFormat4Record);
 
-    //   SDL_DestroyRenderer(renderer);
-    //   SDL_DestroyWindow(window);
-    //   SDL_Quit();
+    float lineHeight = float(font.metrics.ascender - font.metrics.descender +
+                             font.metrics.lineGap) /
+                       float(font.metrics.unitsPerEm);
+    if (lineHeight <= 0.0f) {
+      lineHeight = 1.2f;
+    }
+
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+      std::cerr << "SDL_Init failed: " << SDL_GetError() << "\n";
+      return 1;
+    }
+
+    int winW = 1000;
+    int winH = 600;
+    SDL_Window *window =
+        SDL_CreateWindow("GlyphView (SDL3) - Type text | Drag: Pan | Wheel: "
+                         "Zoom | Ctrl+0: Reset | Esc: Quit",
+                         winW, winH, SDL_WINDOW_RESIZABLE);
+    if (!window) {
+      std::cerr << "SDL_CreateWindow failed: " << SDL_GetError() << "\n";
+      SDL_Quit();
+      return 1;
+    }
+
+    SDL_Renderer *renderer = SDL_CreateRenderer(window, nullptr);
+    if (!renderer) {
+      std::cerr << "SDL_CreateRenderer failed: " << SDL_GetError() << "\n";
+      SDL_DestroyWindow(window);
+      SDL_Quit();
+      return 1;
+    }
+
+    SDL_GetWindowSize(window, &winW, &winH);
+    SDL_Texture *texture =
+        SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                          SDL_TEXTUREACCESS_STREAMING, winW, winH);
+    if (!texture) {
+      std::cerr << "SDL_CreateTexture failed: " << SDL_GetError() << "\n";
+      SDL_DestroyRenderer(renderer);
+      SDL_DestroyWindow(window);
+      SDL_Quit();
+      return 1;
+    }
+
+    SDL_StartTextInput(window);
+
+    std::string text = "GlyphView\nABCabc 0123456789\n";
+    constexpr float defaultZoom = 110.0f;
+    constexpr float defaultPanX = 60.0f;
+    constexpr float defaultPanY = 220.0f;
+
+    float zoom = defaultZoom;
+    float panX = defaultPanX;
+    float panY = defaultPanY;
+
+    bool dragging = false;
+    bool dirty = true;
+    bool running = true;
+
+    std::vector<float> covBuf;
+    std::vector<uint8_t> rgba;
+
+    auto zoomAt = [&](float factor, float pivotX, float pivotY) {
+      float worldX = (pivotX - panX) / zoom;
+      float worldY = (panY - pivotY) / zoom;
+      float newZoom = std::clamp(zoom * factor, 8.0f, 4096.0f);
+      panX = pivotX - worldX * newZoom;
+      panY = pivotY + worldY * newZoom;
+      zoom = newZoom;
+      dirty = true;
+    };
+
+    auto handleEvent = [&](const SDL_Event &event) {
+      switch (event.type) {
+      case SDL_EVENT_QUIT:
+        running = false;
+        break;
+
+      case SDL_EVENT_WINDOW_RESIZED: {
+        int newW = 0, newH = 0;
+        SDL_GetWindowSize(window, &newW, &newH);
+        if (newW > 0 && newH > 0 && (newW != winW || newH != winH)) {
+          winW = newW;
+          winH = newH;
+          SDL_DestroyTexture(texture);
+          texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_RGBA32,
+                                      SDL_TEXTUREACCESS_STREAMING, winW, winH);
+          dirty = true;
+        }
+        break;
+      }
+
+      case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        if (event.button.button == SDL_BUTTON_LEFT ||
+            event.button.button == SDL_BUTTON_MIDDLE) {
+          dragging = true;
+        }
+        break;
+
+      case SDL_EVENT_MOUSE_BUTTON_UP:
+        if (event.button.button == SDL_BUTTON_LEFT ||
+            event.button.button == SDL_BUTTON_MIDDLE) {
+          dragging = false;
+        }
+        break;
+
+      case SDL_EVENT_MOUSE_MOTION:
+        if (dragging) {
+          panX += event.motion.xrel;
+          panY += event.motion.yrel;
+          dirty = true;
+        }
+        break;
+
+      case SDL_EVENT_MOUSE_WHEEL: {
+        float mx = 0.0f, my = 0.0f;
+        SDL_GetMouseState(&mx, &my);
+        float factor = std::pow(1.15f, event.wheel.y);
+        zoomAt(factor, mx, my);
+        break;
+      }
+
+      case SDL_EVENT_TEXT_INPUT:
+        if (!(SDL_GetModState() & SDL_KMOD_CTRL)) {
+          text += event.text.text;
+          dirty = true;
+        }
+        break;
+
+      case SDL_EVENT_KEY_DOWN: {
+        const bool ctrl = (event.key.mod & SDL_KMOD_CTRL) != 0;
+        switch (event.key.key) {
+        case SDLK_ESCAPE:
+          running = false;
+          break;
+        case SDLK_Q:
+          if (ctrl)
+            running = false;
+          break;
+        case SDLK_BACKSPACE:
+          if (ctrl) {
+            text.clear();
+          } else {
+            popUtf8Char(text);
+          }
+          dirty = true;
+          break;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:
+          text.push_back('\n');
+          dirty = true;
+          break;
+        case SDLK_LEFT:
+          panX += 40.0f;
+          dirty = true;
+          break;
+        case SDLK_RIGHT:
+          panX -= 40.0f;
+          dirty = true;
+          break;
+        case SDLK_UP:
+          panY += 40.0f;
+          dirty = true;
+          break;
+        case SDLK_DOWN:
+          panY -= 40.0f;
+          dirty = true;
+          break;
+        case SDLK_EQUALS:
+        case SDLK_KP_PLUS:
+          if (ctrl)
+            zoomAt(1.2f, winW * 0.5f, winH * 0.5f);
+          break;
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS:
+          if (ctrl)
+            zoomAt(1.0f / 1.2f, winW * 0.5f, winH * 0.5f);
+          break;
+        case SDLK_0:
+          if (ctrl) {
+            zoom = defaultZoom;
+            panX = defaultPanX;
+            panY = defaultPanY;
+            dirty = true;
+          }
+          break;
+        default:
+          break;
+        }
+        break;
+      }
+
+      default:
+        break;
+      }
+    };
+
+    while (running) {
+      if (dirty && texture) {
+        renderTextToRGBA(font, text, winW, winH, panX, panY, zoom, lineHeight,
+                         covBuf, rgba);
+        SDL_UpdateTexture(texture, nullptr, rgba.data(), winW * 4);
+        dirty = false;
+      }
+
+      SDL_RenderClear(renderer);
+      if (texture) {
+        SDL_RenderTexture(renderer, texture, nullptr, nullptr);
+      }
+      SDL_RenderPresent(renderer);
+
+      SDL_Event event;
+      if (SDL_WaitEvent(&event)) {
+        handleEvent(event);
+        while (running && SDL_PollEvent(&event)) {
+          handleEvent(event);
+        }
+      }
+    }
+
+    SDL_StopTextInput(window);
+    if (texture)
+      SDL_DestroyTexture(texture);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+    SDL_Quit();
 
   } catch (const std::exception &e) {
     std::cerr << "error: " << e.what() << "\n";
